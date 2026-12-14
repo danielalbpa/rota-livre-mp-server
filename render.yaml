@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: rota-livre-mp
+    runtime: node
+    plan: free
+    buildCommand: "true"
+    startCommand: node server.js
+    healthCheckPath: /health
+    envVars:
+      - key: FIREBASE_PROJECT_ID
+        value: rota-livre-fc671
+      - key: ALLOWED_ORIGIN
+        value: https://rota-livre-fc671.web.app
+      - key: MP_ACCESS_TOKEN
+        sync: false
+      - key: MP_WEBHOOK_SECRET
+        sync: false
+      - key: GOOGLE_SERVICE_ACCOUNT_JSON
+        sync: false
+      - key: PUBLIC_BASE_URL
+        sync: false
