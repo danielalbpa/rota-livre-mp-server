@@ -1,0 +1,1 @@
+{"description":"Servidor pequeno de pagamentos Mercado Pago (Pix) do Rota Livre","engines":{"node":">=18"},"main":"server.js","name":"rota-livre-mp-server","private":true,"scripts":{"start":"node server.js","test":"node --test test/server.test.js"},"version":"1.0.0"}
