@@ -317,7 +317,11 @@ class MercadoPago {
       transaction_amount: Number(order.amount),
       description: order.kind === 'creditos'
         ? 'Rota Livre — ' + order.credits + ' créditos de corrida'
-        : 'Rota Livre — rádio dos passageiros ' + order.days + ' dias',
+        : order.kind === 'radio_amigo'
+          ? 'Rota Livre — Rádio Amigo ' +
+            (order.lifetime || order.plan === 'vitalicio'
+              ? 'vitalício' : '30 dias')
+          : 'Rota Livre — rádio dos passageiros ' + order.days + ' dias',
       payment_method_id: 'pix',
       external_reference: orderId,
       payer: { email: payerEmail },
@@ -339,7 +343,8 @@ function paymentView(orderId, order, payment) {
   const tx = (((payment || {}).point_of_interaction || {}).transaction_data) || {};
   return {
     orderId,
-    status: order.status,
+    status: (payment && payment.status) || order.mpStatus || '',
+    orderStatus: order.status,
     mpStatus: (payment && payment.status) || order.mpStatus || '',
     mpPaymentId: String((payment && payment.id) || order.mpPaymentId || ''),
     amount: Number(order.amount),
@@ -357,6 +362,12 @@ function validateOrder(order, pixCfg) {
     const ok = (Number(order.amount) === 5 && Number(order.credits) === 15) ||
                (Number(order.amount) === 10 && Number(order.credits) === 20);
     if (!ok) throw new HttpError(422, 'pedido_invalido', 'Pacote de créditos inválido.');
+  } else if (order.kind === 'radio_amigo') {
+    const ok = (order.plan === '30d' && Number(order.days) === 30 &&
+                !order.lifetime && Number(order.amount) === 7.99) ||
+               (order.plan === 'vitalicio' && Number(order.days) === 0 &&
+                order.lifetime === true && Number(order.amount) === 14.99);
+    if (!ok) throw new HttpError(422, 'pedido_invalido', 'Plano do Rádio Amigo inválido.');
   } else if (order.kind === 'radio_passageiro') {
     const price = Number(order.days) === 30
       ? Number((pixCfg || {}).passRadio30Price)
@@ -402,7 +413,7 @@ async function grantIfApproved(db, orderId, payment) {
     const writes = [];
     const orderPatch = {
       status: 'confirmado',
-      provider: 'mercadopago',
+      provider: 'mercado_pago',
       mpPaymentId: String(payment.id),
       mpStatus: 'approved',
       confirmedAt: t,
@@ -413,18 +424,36 @@ async function grantIfApproved(db, orderId, payment) {
     writes.push(db.updateWrite('purchaseOrders/' + orderId, orderPatch));
     if (order.kind === 'creditos') {
       const cur = await db.getDoc('rideCredits/' + order.uid, tx);
-      const base = cur ? Number(cur.balance || 0) : 5; /* 5 grátis iniciais */
+      const base = cur ? Number(cur.balance || 0) : 0; /* lançamento limpo: sem crédito grátis */
       writes.push(db.updateWrite('rideCredits/' + order.uid, {
         balance: base + Number(order.credits),
         spent: cur ? Number(cur.spent || 0) : 0,
         refunded: cur ? Number(cur.refunded || 0) : 0,
-        freeGranted: true,
+        freeGranted: cur ? !!cur.freeGranted : false,
         nome: order.nome || (cur && cur.nome) || '',
         code: order.code || (cur && cur.code) || '',
         lastGrantAt: t,
         lastGrantAmount: Number(order.credits),
         updatedAt: t,
       }));
+    } else if (order.kind === 'radio_amigo') {
+      const cur = await db.getDoc('friendRadioAccess/' + order.uid, tx);
+      const patch = {
+        nome: order.nome || (cur && cur.nome) || '',
+        code: order.code || (cur && cur.code) || '',
+        grantedBy: 'mercadopago',
+        updatedAt: t,
+      };
+      if (order.lifetime || order.plan === 'vitalicio') {
+        patch.lifetime = true;
+        patch.unlockedUntil = cur ? Number(cur.unlockedUntil || 0) : 0;
+      } else {
+        patch.lifetime = cur ? !!cur.lifetime : false;
+        patch.unlockedUntil =
+          Math.max(cur ? Number(cur.unlockedUntil || 0) : 0, t) +
+          30 * 24 * 3600 * 1000;
+      }
+      writes.push(db.updateWrite('friendRadioAccess/' + order.uid, patch));
     } else {
       const cur = await db.getDoc('passRadioAccess/' + order.uid, tx);
       const until = Math.max(cur ? Number(cur.unlockedUntil || 0) : 0, t) +
@@ -554,7 +583,7 @@ function createApp(deps) {
           const order = await db.getDoc('purchaseOrders/' + orderId);
           if (order && order.status !== 'confirmado') {
             const patch = {
-              provider: 'mercadopago',
+              provider: 'mercado_pago',
               mpPaymentId: String(payment.id),
               mpStatus: payment.status || '',
               updatedAt: nowMs(),
@@ -596,10 +625,10 @@ function createApp(deps) {
           const r = await reconcile(orderId, order);
           return send(200, paymentView(orderId, r.order, r.payment));
         }
-        const email = String(body.email || user.email || '').trim();
+        const email = String(body.payerEmail || body.email || user.email || '').trim();
         if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
           return send(422, {
-            ok: false, error: 'email_necessario',
+            ok: false, error: 'email_necessario', code: 'email_necessario',
             message: 'Informe um e-mail pra gerar o Pix.',
             needsEmail: true, orderId,
           });
@@ -607,7 +636,7 @@ function createApp(deps) {
         const payment = await mp.createPixPayment(order, orderId, email);
         const view = paymentView(orderId, order, payment);
         const patch = {
-          provider: 'mercadopago',
+          provider: 'mercado_pago',
           mpPaymentId: view.mpPaymentId,
           mpStatus: view.mpStatus,
           mpQrCode: view.qrCode,
@@ -644,6 +673,7 @@ function createApp(deps) {
       return send(status, {
         ok: false,
         error: (e && e.code) || 'erro',
+        code: (e && e.code) || 'erro',
         message: (e && e.message) || 'Erro inesperado.',
       });
     }
